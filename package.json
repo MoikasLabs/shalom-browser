@@ -15,5 +15,8 @@
     "ethers": "^6.13.0",
     "express": "^5.2.1",
     "playwright": "^1.58.2"
+  },
+  "devDependencies": {
+    "axios": "^1.13.5"
   }
 }

@@ -3,22 +3,34 @@
  * Tests core functionality with real Chromium instance
  */
 
-const { chromium } = require('playwright');
-const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 
 const API_BASE = 'http://127.0.0.1:9876';
 
-// Test utilities
+// Test utilities using native fetch (no axios dependency)
 async function api(method, endpoint, data = null) {
   const url = `${API_BASE}${endpoint}`;
-  const config = { method, url, headers: {} };
+  const options = {
+    method,
+    headers: {}
+  };
   if (data) {
-    config.data = data;
-    config.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(data);
+    options.headers['Content-Type'] = 'application/json';
   }
-  return axios(config);
+  
+  const res = await fetch(url, options);
+  const resData = await res.json().catch(() => null);
+  
+  if (!res.ok) {
+    const error = new Error(resData?.error || res.statusText);
+    error.status = res.status;
+    error.response = { status: res.status, data: resData };
+    throw error;
+  }
+  
+  return { data: resData, status: res.status };
 }
 
 // Suite
@@ -29,7 +41,7 @@ async function runTests() {
   // Test 1: Health check
   try {
     const { data } = await api('get', '/health');
-    console.assert(data.status === 'ok', 'Health status should be ok');
+    console.assert(data && data.status === 'ok', 'Health status should be ok');
     console.log('✅ Health check');
     results.push({ name: 'Health', passed: true });
   } catch (e) {
@@ -39,8 +51,8 @@ async function runTests() {
 
   // Test 2: Wallet status
   try {
-    const { data } = await api('get', '/wallet/status');
-    console.assert(data.configured === true, 'Wallet should be configured');
+    const res = await api('get', '/wallet/status');
+    console.assert(res.data && res.data.configured === true, 'Wallet should be configured');
     console.log('✅ Wallet status');
     results.push({ name: 'Wallet Status', passed: true });
   } catch (e) {
@@ -50,8 +62,8 @@ async function runTests() {
 
   // Test 3: Launch browser (Chromium)
   try {
-    const { data } = await api('post', '/launch', { headless: true });
-    console.assert(data.status === 'launched', 'Should launch browser');
+    const res = await api('post', '/launch', { headless: true });
+    console.assert(res.data && res.data.status === 'launched', 'Should launch browser');
     console.log('✅ Launch Chromium');
     results.push({ name: 'Launch', passed: true });
   } catch (e) {
@@ -61,19 +73,19 @@ async function runTests() {
 
   // Test 4: Navigate (async job)
   try {
-    const { data } = await api('post', '/navigate', { 
+    const res = await api('post', '/navigate', { 
       url: 'https://example.com',
       waitUntil: 'networkidle'
     });
-    console.assert(data.jobId !== undefined, 'Should return jobId');
-    console.log('✅ Navigate (job started):', data.jobId);
+    console.assert(res.data && res.data.jobId !== undefined, 'Should return jobId');
+    console.log('✅ Navigate (job started):', res.data.jobId);
     
     // Poll for completion
     let completed = false;
     let retries = 10;
     while (!completed && retries > 0) {
       await new Promise(r => setTimeout(r, 2000));
-      const statusRes = await api('get', `/job/${data.jobId}`);
+      const statusRes = await api('get', `/job/${res.data.jobId}`);
       if (statusRes.data.status === 'complete') {
         completed = true;
         console.assert(statusRes.data.result.url.includes('example.com'), 'Should navigate to target');
@@ -89,10 +101,10 @@ async function runTests() {
 
   // Test 5: Page info
   try {
-    const { data } = await api('get', '/info');
-    console.assert(data.title !== undefined, 'Should have page title');
-    console.assert(data.url !== undefined, 'Should have URL');
-    console.log('✅ Page info:', data.title);  
+    const res = await api('get', '/info');
+    console.assert(res.data && res.data.title !== undefined, 'Should have page title');
+    console.assert(res.data && res.data.url !== undefined, 'Should have URL');
+    console.log('✅ Page info:', res.data.title);  
     results.push({ name: 'Page Info', passed: true });
   } catch (e) {
     console.log('❌ Page info:', e.message);
@@ -101,15 +113,15 @@ async function runTests() {
 
   // Test 6: Screenshot
   try {
-    const { data } = await api('post', '/screenshot', { fullPage: true });
-    console.assert(data.jobId !== undefined, 'Should return jobId');
+    const res = await api('post', '/screenshot', { fullPage: true });
+    console.assert(res.data && res.data.jobId !== undefined, 'Should return jobId');
     
     // Wait for screenshot
     let completed = false;
     let retries = 10;
     while (!completed && retries > 0) {
       await new Promise(r => setTimeout(r, 2000));
-      const statusRes = await api('get', `/job/${data.jobId}`);
+      const statusRes = await api('get', `/job/${res.data.jobId}`);
       if (statusRes.data.status === 'complete') {
         completed = true;
         console.assert(statusRes.data.result.base64.length > 1000, 'Should return base64 image');
@@ -125,8 +137,8 @@ async function runTests() {
 
   // Test 7: Close browser
   try {
-    const { data } = await api('post', '/close');
-    console.assert(data.status === 'closed', 'Should close browser');
+    const res = await api('post', '/close');
+    console.assert(res.data && res.data.status === 'closed', 'Should close browser');
     console.log('✅ Close browser');
     results.push({ name: 'Close', passed: true });
   } catch (e) {
@@ -141,7 +153,7 @@ async function runTests() {
       requests.push(api('get', '/health'));
     }
     const responses = await Promise.allSettled(requests);
-    const rateLimited = responses.filter(r => r.status === 'rejected' && r.reason?.response?.status === 429);
+    const rateLimited = responses.filter(r => r.status === 'rejected' && r.reason?.status === 429);
     console.log(`✅ Rate limiting: ${rateLimited.length} requests limited`);
     results.push({ name: 'Rate Limit', passed: rateLimited.length > 0 });
   } catch (e) {

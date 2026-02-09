@@ -355,6 +355,142 @@ app.post('/close', async (req, res) => {
   res.json({ status: 'closed' });
 });
 
+// Scroll page
+app.post('/scroll', async (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  
+  const { direction = 'down', amount = 500, selector } = req.body || {};
+  
+  try {
+    if (selector) {
+      // Scroll specific element
+      await page.evaluate(({ sel, amt, dir }) => {
+        const el = document.querySelector(sel);
+        if (el) {
+          el.scrollBy({ top: dir === 'down' ? amt : -amt, behavior: 'smooth' });
+        }
+      }, { selector, amount, direction });
+    } else {
+      // Scroll full page
+      await page.evaluate(({ amt, dir }) => {
+        window.scrollBy({ top: dir === 'down' ? amt : -amt, behavior: 'smooth' });
+      }, { amount, direction });
+    }
+    
+    await page.waitForTimeout(500);
+    res.json({ scrolled: direction, amount, selector: selector || 'window' });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Type text (with more options)
+app.post('/type', async (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  
+  const { selector, text, clear = true, submit = false, delay = 0 } = req.body;
+  if (!selector || !text) {
+    return res.status(400).json({ error: 'selector and text required' });
+  }
+  
+  try {
+    const locator = page.locator(selector).first();
+    
+    if (clear) {
+      await locator.fill(text);
+    } else {
+      await locator.pressSequentially(text, { delay });
+    }
+    
+    if (submit) {
+      await locator.press('Enter');
+    }
+    
+    res.json({ selector, text: text.substring(0, 50), clear, submit });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Fill form (multiple fields at once)
+app.post('/fill-form', async (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  
+  const { fields, submit = false } = req.body || {};
+  if (!fields || !Array.isArray(fields)) {
+    return res.status(400).json({ error: 'fields array required' });
+  }
+  
+  const results = [];
+  
+  try {
+    for (const field of fields) {
+      const { selector, value, type = 'text' } = field;
+      const locator = page.locator(selector).first();
+      
+      if (type === 'checkbox' || type === 'radio') {
+        if (value) await locator.check();
+        else await locator.uncheck();
+      } else if (type === 'select') {
+        await locator.selectOption(value);
+      } else {
+        await locator.fill(value);
+      }
+      
+      results.push({ selector, type, filled: true });
+    }
+    
+    if (submit) {
+      await page.locator('button[type="submit"], input[type="submit"]').first().click();
+    }
+    
+    res.json({ fields: results, submitted: submit });
+  } catch (error) {
+    res.status(500).json({ error: error.message, fields: results });
+  }
+});
+
+// Get form data
+app.get('/form-data', async (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  
+  try {
+    const formData = await page.evaluate(() => {
+      const data = {};
+      document.querySelectorAll('input, textarea, select').forEach(el => {
+        const name = el.name || el.id || el.placeholder;
+        if (name) {
+          data[name] = el.value;
+        }
+      });
+      return data;
+    });
+    
+    res.json(formData);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Press key
+app.post('/press', async (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  
+  const { key, selector } = req.body;
+  if (!key) return res.status(400).json({ error: 'key required' });
+  
+  try {
+    if (selector) {
+      await page.locator(selector).first().press(key);
+    } else {
+      await page.keyboard.press(key);
+    }
+    res.json({ key, selector: selector || 'page' });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 // WALLET ENDPOINTS
 
 // Inject wallet provider into current page
