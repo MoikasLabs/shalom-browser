@@ -5,7 +5,7 @@ After=network.target
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/root/.openclaw/tools/browser-service
+WorkingDirectory=/root/dev/projects/shalom-browser
 ExecStart=/usr/bin/node server-v2.js
 Restart=always
 RestartSec=3
