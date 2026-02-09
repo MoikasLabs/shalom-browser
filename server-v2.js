@@ -22,6 +22,54 @@ let page = null;
 const screenshotsDir = path.join(__dirname, 'screenshots');
 if (!fs.existsSync(screenshotsDir)) fs.mkdirSync(screenshotsDir, { recursive: true });
 
+// Screenshot cleanup configuration
+const SCREENSHOT_MAX_AGE_HOURS = 24; // Delete screenshots older than 24 hours
+const SCREENSHOT_MAX_COUNT = 50; // Or keep only last 50 screenshots
+
+// Cleanup old screenshots
+function cleanupScreenshots() {
+  try {
+    const files = fs.readdirSync(screenshotsDir)
+      .filter(f => f.endsWith('.png'))
+      .map(f => {
+        const filepath = path.join(screenshotsDir, f);
+        const stats = fs.statSync(filepath);
+        return { name: f, path: filepath, mtime: stats.mtime, age: (Date.now() - stats.mtime.getTime()) / 1000 / 60 / 60 };
+      })
+      .sort((a, b) => b.mtime - a.mtime); // Newest first
+
+    // Delete old screenshots by age
+    let deleted = 0;
+    files.forEach(file => {
+      if (file.age > SCREENSHOT_MAX_AGE_HOURS) {
+        fs.unlinkSync(file.path);
+        deleted++;
+      }
+    });
+
+    // Or enforce max count (keep most recent)
+    if (files.length > SCREENSHOT_MAX_COUNT) {
+      files.slice(SCREENSHOT_MAX_COUNT).forEach(file => {
+        if (fs.existsSync(file.path)) {
+          fs.unlinkSync(file.path);
+          deleted++;
+        }
+      });
+    }
+
+    if (deleted > 0) {
+      console.log(`[Cleanup] Deleted ${deleted} old screenshot(s)`);
+    }
+  } catch (error) {
+    console.error('[Cleanup] Error:', error.message);
+  }
+}
+
+// Run cleanup every hour
+setInterval(cleanupScreenshots, 60 * 60 * 1000);
+// Also run on startup
+cleanupScreenshots();
+
 // Create async job
 function createJob(type, promise) {
   const id = ++jobId;
