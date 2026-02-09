@@ -9,6 +9,22 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 
+// Wallet support
+const { WalletProvider } = require('./wallet-provider');
+let walletProvider = null;
+
+// Load wallet from Moltlaunch config
+const walletPath = path.join(process.env.HOME || '/root', '.moltlaunch/wallet.json');
+if (fs.existsSync(walletPath)) {
+  try {
+    const walletData = JSON.parse(fs.readFileSync(walletPath, 'utf8'));
+    walletProvider = new WalletProvider(walletData.privateKey, walletData.address);
+    console.log(`[Wallet] Loaded: ${walletData.address}`);
+  } catch (e) {
+    console.error('[Wallet] Failed to load:', e.message);
+  }
+}
+
 const app = express();
 app.use(express.json({ limit: '50mb' }));
 app.use(cors({ origin: '*' }));
@@ -244,6 +260,62 @@ app.post('/close', async (req, res) => {
     page = null;
   }
   res.json({ status: 'closed' });
+});
+
+// WALLET ENDPOINTS
+
+// Inject wallet provider into current page
+app.post('/wallet/connect', async (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  if (!walletProvider) return res.status(500).json({ error: 'No wallet configured' });
+  
+  try {
+    const script = walletProvider.getInjectScript();
+    await page.evaluate(script);
+    
+    // Wait a moment for injection to complete
+    await page.waitForTimeout(500);
+    
+    // Verify injection worked
+    const hasEthereum = await page.evaluate(() => !!window.ethereum);
+    
+    res.json({ 
+      connected: hasEthereum, 
+      address: walletProvider.address,
+      chainId: walletProvider.chainId,
+      message: hasEthereum ? 'Wallet injected successfully' : 'Injection failed'
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Get wallet status
+app.get('/wallet/status', (req, res) => {
+  if (!walletProvider) {
+    return res.json({ configured: false });
+  }
+  res.json({
+    configured: true,
+    address: walletProvider.address,
+    chainId: walletProvider.chainId,
+    autoApprove: walletProvider.autoApprove
+  });
+});
+
+// Sign a message (server-side)
+app.post('/wallet/sign', async (req, res) => {
+  if (!walletProvider) return res.status(500).json({ error: 'No wallet configured' });
+  
+  const { message } = req.body;
+  if (!message) return res.status(400).json({ error: 'Message required' });
+  
+  try {
+    const signature = await walletProvider.signMessage(message);
+    res.json({ signature, address: walletProvider.address });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
 });
 
 const PORT = process.env.BROWSER_PORT || 9876;
