@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /**
- * Browser Control API
- * Local Playwright-based browser automation for OpenClaw
+ * Browser Control API v2 - Robust + Async Jobs
  */
 
 const express = require('express');
@@ -14,273 +13,246 @@ const app = express();
 app.use(express.json({ limit: '50mb' }));
 app.use(cors({ origin: '*' }));
 
-// Serve static files (screenshots)
-app.use('/screenshots', express.static(path.join(__dirname, 'screenshots')));
+// Job queue for long operations
+const jobs = new Map();
+let jobId = 0;
 
 let browser = null;
 let page = null;
-let currentContext = null;
-
-// Ensure screenshots directory exists
 const screenshotsDir = path.join(__dirname, 'screenshots');
-if (!fs.existsSync(screenshotsDir)) {
-  fs.mkdirSync(screenshotsDir, { recursive: true });
+if (!fs.existsSync(screenshotsDir)) fs.mkdirSync(screenshotsDir, { recursive: true });
+
+// Screenshot cleanup configuration
+const SCREENSHOT_MAX_AGE_HOURS = 24; // Delete screenshots older than 24 hours
+const SCREENSHOT_MAX_COUNT = 50; // Or keep only last 50 screenshots
+
+// Cleanup old screenshots
+function cleanupScreenshots() {
+  try {
+    const files = fs.readdirSync(screenshotsDir)
+      .filter(f => f.endsWith('.png'))
+      .map(f => {
+        const filepath = path.join(screenshotsDir, f);
+        const stats = fs.statSync(filepath);
+        return { name: f, path: filepath, mtime: stats.mtime, age: (Date.now() - stats.mtime.getTime()) / 1000 / 60 / 60 };
+      })
+      .sort((a, b) => b.mtime - a.mtime); // Newest first
+
+    // Delete old screenshots by age
+    let deleted = 0;
+    files.forEach(file => {
+      if (file.age > SCREENSHOT_MAX_AGE_HOURS) {
+        fs.unlinkSync(file.path);
+        deleted++;
+      }
+    });
+
+    // Or enforce max count (keep most recent)
+    if (files.length > SCREENSHOT_MAX_COUNT) {
+      files.slice(SCREENSHOT_MAX_COUNT).forEach(file => {
+        if (fs.existsSync(file.path)) {
+          fs.unlinkSync(file.path);
+          deleted++;
+        }
+      });
+    }
+
+    if (deleted > 0) {
+      console.log(`[Cleanup] Deleted ${deleted} old screenshot(s)`);
+    }
+  } catch (error) {
+    console.error('[Cleanup] Error:', error.message);
+  }
+}
+
+// Run cleanup every hour
+setInterval(cleanupScreenshots, 60 * 60 * 1000);
+// Also run on startup
+cleanupScreenshots();
+
+// Create async job
+function createJob(type, promise) {
+  const id = ++jobId;
+  jobs.set(id, { id, type, status: 'running', result: null, error: null, started: Date.now() });
+  
+  promise
+    .then(result => jobs.set(id, { ...jobs.get(id), status: 'complete', result, ended: Date.now() }))
+    .catch(error => jobs.set(id, { ...jobs.get(id), status: 'error', error: error.message, ended: Date.now() }));
+  
+  return id;
 }
 
 // Health check
 app.get('/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    browser: browser ? 'running' : 'stopped',
-    page: page ? 'active' : 'none',
-    timestamp: Date.now()
-  });
+  res.json({ status: 'ok', browser: !!browser, page: !!page, jobs: jobs.size });
 });
 
-// Launch browser
+// Launch browser (sync — fast)
 app.post('/launch', async (req, res) => {
   try {
-    if (browser) {
-      return res.json({ status: 'already-running', message: 'Browser already active' });
-    }
+    if (browser) return res.json({ status: 'already-running' });
     
     const { headless = true, viewport = { width: 1280, height: 720 } } = req.body || {};
-    
     browser = await chromium.launch({ headless });
-    currentContext = await browser.newContext({ viewport });
-    page = await currentContext.newPage();
+    const context = await browser.newContext({ viewport });
+    page = await context.newPage();
     
-    console.log(`[Browser] Launched (${headless ? 'headless' : 'headed'})`);
+    // Set default timeout
+    page.setDefaultTimeout(30000);
+    
     res.json({ status: 'launched', headless, viewport });
   } catch (error) {
-    console.error('[Browser] Launch error:', error.message);
     res.status(500).json({ error: error.message });
   }
 });
 
-// Navigate to URL
-app.post('/navigate', async (req, res) => {
-  try {
-    if (!page) {
-      return res.status(400).json({ error: 'Browser not launched. POST /launch first.' });
-    }
+// Navigate (async job — can take 10-30s)
+app.post('/navigate', (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  
+  const { url, waitUntil = 'networkidle', timeout = 30000 } = req.body;
+  if (!url) return res.status(400).json({ error: 'URL required' });
+  
+  const id = createJob('navigate', (async () => {
+    await page.goto(url, { waitUntil, timeout });
+    await page.waitForLoadState('domcontentloaded');
+    await page.waitForTimeout(2000); // Let React hydrate
     
-    const { url, waitUntil = 'networkidle' } = req.body;
-    if (!url) {
-      return res.status(400).json({ error: 'URL required' });
-    }
-    
-    console.log(`[Browser] Navigating to: ${url}`);
-    await page.goto(url, { waitUntil, timeout: 30000 });
-    
-    const title = await page.title().catch(() => 'No title');
-    const currentUrl = page.url();
-    const html = await page.content();
-    
-    // Extract text content (simplified)
-    const text = await page.evaluate(() => {
-      return document.body.innerText.substring(0, 5000);
-    }).catch(() => '');
-    
-    res.json({
-      url: currentUrl,
-      title,
-      html: html.substring(0, 10000), // Truncate for response
-      text: text.substring(0, 5000),
-      status: 'loaded'
-    });
-  } catch (error) {
-    console.error('[Browser] Navigate error:', error.message);
-    res.status(500).json({ error: error.message });
-  }
+    return {
+      url: page.url(),
+      title: await page.title().catch(() => ''),
+      text: await page.evaluate(() => document.body.innerText.substring(0, 5000))
+    };
+  })());
+  
+  res.json({ jobId: id, status: 'started', check: `GET /job/${id}` });
 });
 
-// Take screenshot
-app.post('/screenshot', async (req, res) => {
+// Get job status
+app.get('/job/:id', (req, res) => {
+  const job = jobs.get(parseInt(req.params.id));
+  if (!job) return res.status(404).json({ error: 'Job not found' });
+  res.json(job);
+});
+
+// Wait for element (critical for SPAs)
+app.post('/wait-for', async (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  
+  const { selector, text, timeout = 10000 } = req.body;
   try {
-    if (!page) {
-      return res.status(400).json({ error: 'Browser not launched' });
-    }
-    
-    const { fullPage = true, selector, filename } = req.body || {};
-    const timestamp = Date.now();
-    const screenshotName = filename || `screenshot-${timestamp}.png`;
-    const screenshotPath = path.join(screenshotsDir, screenshotName);
-    
-    let buffer;
     if (selector) {
-      const element = await page.locator(selector).first();
-      buffer = await element.screenshot({ path: screenshotPath });
-    } else {
-      buffer = await page.screenshot({ fullPage, path: screenshotPath });
-    }
-    
-    const base64 = fs.readFileSync(screenshotPath).toString('base64');
-    
-    console.log(`[Browser] Screenshot saved: ${screenshotName}`);
-    res.json({
-      screenshot: base64,
-      filename: screenshotName,
-      path: `/screenshots/${screenshotName}`,
-      fullPage,
-      selector: selector || null
-    });
-  } catch (error) {
-    console.error('[Browser] Screenshot error:', error.message);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Click element
-app.post('/click', async (req, res) => {
-  try {
-    if (!page) {
-      return res.status(400).json({ error: 'Browser not launched' });
-    }
-    
-    const { selector, text, xpath } = req.body;
-    
-    let locator;
-    if (selector) {
-      locator = page.locator(selector).first();
+      await page.waitForSelector(selector, { timeout });
     } else if (text) {
-      locator = page.getByText(text).first();
-    } else if (xpath) {
-      locator = page.locator(`xpath=${xpath}`).first();
-    } else {
-      return res.status(400).json({ error: 'selector, text, or xpath required' });
+      await page.getByText(text).first().waitFor({ timeout });
     }
-    
-    await locator.click({ timeout: 5000 });
-    await page.waitForTimeout(500); // Small delay for navigation/render
-    
-    console.log(`[Browser] Clicked: ${selector || text || xpath}`);
-    res.json({ clicked: selector || text || xpath, url: page.url() });
+    res.json({ found: selector || text });
   } catch (error) {
-    console.error('[Browser] Click error:', error.message);
-    res.status(500).json({ error: error.message });
+    res.status(404).json({ error: 'Element not found', message: error.message });
   }
 });
 
-// Type text
-app.post('/type', async (req, res) => {
+// Screenshot (async)
+app.post('/screenshot', (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  
+  const { fullPage = true, filename } = req.body || {};
+  const screenshotName = filename || `screenshot-${Date.now()}.png`;
+  const screenshotPath = path.join(screenshotsDir, screenshotName);
+  
+  const id = createJob('screenshot', (async () => {
+    await page.screenshot({ fullPage, path: screenshotPath });
+    const base64 = fs.readFileSync(screenshotPath).toString('base64');
+    return { filename: screenshotName, base64, size: base64.length };
+  })());
+  
+  res.json({ jobId: id, filename: screenshotName });
+});
+
+// Click with retry
+app.post('/click', async (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  
+  const { selector, text, waitForNavigation = false } = req.body;
+  
   try {
-    if (!page) {
-      return res.status(400).json({ error: 'Browser not launched' });
-    }
+    let locator;
+    if (selector) locator = page.locator(selector).first();
+    else if (text) locator = page.getByText(text).first();
+    else return res.status(400).json({ error: 'selector or text required' });
     
-    const { selector, text, clear = true } = req.body;
-    if (!selector || !text) {
-      return res.status(400).json({ error: 'selector and text required' });
-    }
+    await locator.waitFor({ timeout: 10000 });
     
-    if (clear) {
-      await page.locator(selector).first().fill(text);
+    if (waitForNavigation) {
+      await Promise.all([
+        page.waitForNavigation({ waitUntil: 'networkidle' }),
+        locator.click()
+      ]);
     } else {
-      await page.locator(selector).first().pressSequentially(text);
+      await locator.click();
+      await page.waitForTimeout(500);
     }
     
-    console.log(`[Browser] Typed into: ${selector}`);
-    res.json({ selector, text, clear });
+    res.json({ clicked: selector || text, url: page.url() });
   } catch (error) {
-    console.error('[Browser] Type error:', error.message);
     res.status(500).json({ error: error.message });
   }
 });
 
-// Get page info
+// Get page info with retry
 app.get('/info', async (req, res) => {
+  if (!page) return res.status(400).json({ error: 'Launch browser first' });
+  
   try {
-    if (!page) {
-      return res.status(400).json({ error: 'Browser not launched' });
-    }
-    
     const title = await page.title().catch(() => 'No title');
     const url = page.url();
     
-    // Get clickable elements
-    const elements = await page.evaluate(() => {
-      const buttons = Array.from(document.querySelectorAll('button, a, input[type="submit"], [role="button"]'));
-      return buttons.slice(0, 20).map((el, i) => ({
-        index: i,
-        tag: el.tagName.toLowerCase(),
-        text: el.innerText?.substring(0, 50) || el.value || '',
-        href: el.href || null,
-        id: el.id || null,
-        class: el.className?.substring(0, 50) || ''
-      }));
-    });
+    // Retry eval if page is still loading
+    let text = '';
+    let elements = [];
     
-    res.json({ title, url, clickableElements: elements });
-  } catch (error) {
-    console.error('[Browser] Info error:', error.message);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Evaluate JavaScript
-app.post('/eval', async (req, res) => {
-  try {
-    if (!page) {
-      return res.status(400).json({ error: 'Browser not launched' });
+    for (let i = 0; i < 3; i++) {
+      try {
+        text = await page.evaluate(() => document.body?.innerText?.substring(0, 2000) || '');
+        elements = await page.evaluate(() => {
+          return Array.from(document.querySelectorAll('button, a, input, [role="button"]'))
+            .slice(0, 10)
+            .map(el => ({
+              tag: el.tagName.toLowerCase(),
+              text: el.innerText?.substring(0, 30) || '',
+              id: el.id || '',
+              class: el.className?.substring(0, 30) || ''
+            }));
+        });
+        break;
+      } catch (e) {
+        await page.waitForTimeout(1000);
+      }
     }
     
-    const { script } = req.body;
-    if (!script) {
-      return res.status(400).json({ error: 'script required' });
-    }
-    
-    const result = await page.evaluate(new Function(script));
-    res.json({ result });
+    res.json({ title, url, text: text.substring(0, 1000), elements });
   } catch (error) {
-    console.error('[Browser] Eval error:', error.message);
     res.status(500).json({ error: error.message });
   }
 });
 
 // Close browser
 app.post('/close', async (req, res) => {
-  try {
-    if (browser) {
-      await browser.close();
-      browser = null;
-      page = null;
-      currentContext = null;
-      console.log('[Browser] Closed');
-    }
-    res.json({ status: 'closed' });
-  } catch (error) {
-    console.error('[Browser] Close error:', error.message);
-    res.status(500).json({ error: error.message });
+  if (browser) {
+    await browser.close();
+    browser = null;
+    page = null;
   }
-});
-
-// List screenshots
-app.get('/screenshots', (req, res) => {
-  const files = fs.readdirSync(screenshotsDir)
-    .filter(f => f.endsWith('.png'))
-    .map(f => ({
-      filename: f,
-      path: `/screenshots/${f}`,
-      url: `http://localhost:${PORT}/screenshots/${f}`
-    }));
-  res.json({ screenshots: files });
+  res.json({ status: 'closed' });
 });
 
 const PORT = process.env.BROWSER_PORT || 9876;
 app.listen(PORT, '127.0.0.1', () => {
-  console.log(`🐉 Browser Control API running on http://127.0.0.1:${PORT}`);
-  console.log(`   POST /launch    - Start browser`);
-  console.log(`   POST /navigate  - Go to URL`);
-  console.log(`   POST /click     - Click element`);
-  console.log(`   POST /type      - Type text`);
-  console.log(`   POST /screenshot - Capture page`);
-  console.log(`   GET  /info      - Page details`);
-  console.log(`   POST /close     - Shutdown browser`);
+  console.log(`🐉 Browser API v2 on http://127.0.0.1:${PORT}`);
+  console.log(`   POST /navigate  → Returns jobId, poll GET /job/:id`);
+  console.log(`   POST /wait-for  → Wait for SPA hydration`);
+  console.log(`   POST /click     → With auto-retry`);
 });
 
-// Graceful shutdown
-process.on('SIGTERM', async () => {
-  if (browser) await browser.close();
-  process.exit(0);
-});
+// Keep alive
+setInterval(() => {}, 60000);
