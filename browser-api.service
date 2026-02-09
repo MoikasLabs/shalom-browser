@@ -6,7 +6,7 @@ After=network.target
 Type=simple
 User=root
 WorkingDirectory=/root/dev/projects/shalom-browser
-ExecStart=/usr/bin/node server-v2.js
+ExecStart=/usr/bin/node server.js
 Restart=always
 RestartSec=3
 Environment=BROWSER_PORT=9876
