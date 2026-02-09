@@ -9,17 +9,38 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 
+// Load environment variables (with dotenv if available, but not required)
+require('dotenv').config();
+
+// Configuration from environment or defaults
+const CONFIG = {
+  port: process.env.BROWSER_PORT || 9876,
+  screenshotsDir: process.env.SCREENSHOTS_DIR || path.join(__dirname, 'screenshots'),
+  walletPath: process.env.WALLET_PATH || path.join(process.env.HOME || '/root', '.moltlaunch/wallet.json'),
+  corsOrigins: process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(',') : ['http://localhost', 'https://localhost', 'http://127.0.0.1', 'https://127.0.0.1'],
+  rateLimitWindow: parseInt(process.env.RATE_LIMIT_WINDOW_MS) || 60000,
+  rateLimitMax: parseInt(process.env.RATE_LIMIT_MAX) || 30,
+  screenshotMaxAgeHours: parseInt(process.env.SCREENSHOT_MAX_AGE_HOURS) || 24,
+  screenshotMaxCount: parseInt(process.env.SCREENSHOT_MAX_COUNT) || 50,
+  screenshotCleanupInterval: parseInt(process.env.SCREENSHOT_CLEANUP_INTERVAL_MS) || 3600000,
+  auditLogMax: parseInt(process.env.AUDIT_LOG_MAX) || 1000
+};
+
+// Ensure screenshots directory exists
+if (!fs.existsSync(CONFIG.screenshotsDir)) {
+  fs.mkdirSync(CONFIG.screenshotsDir, { recursive: true });
+}
+
 // Wallet support
 const { WalletProvider } = require('./wallet-provider');
 let walletProvider = null;
 
-// Load wallet from Moltlaunch config
-const walletPath = path.join(process.env.HOME || '/root', '.moltlaunch/wallet.json');
-if (fs.existsSync(walletPath)) {
+// Load wallet from config
+if (fs.existsSync(CONFIG.walletPath)) {
   try {
-    const walletData = JSON.parse(fs.readFileSync(walletPath, 'utf8'));
+    const walletData = JSON.parse(fs.readFileSync(CONFIG.walletPath, 'utf8'));
     walletProvider = new WalletProvider(walletData.privateKey, walletData.address);
-    console.log(`[Wallet] Loaded: ${walletData.address}`);
+    console.log(`[Wallet] Loaded from ${CONFIG.walletPath}: ${walletData.address}`);
   } catch (e) {
     console.error('[Wallet] Failed to load:', e.message);
   }
@@ -28,16 +49,13 @@ if (fs.existsSync(walletPath)) {
 const app = express();
 app.use(express.json({ limit: '50mb' }));
 
-// CORS - restricted to localhost only for security
+// CORS - configurable via environment
 app.use(cors({ 
   origin: function(origin, callback) {
     // Allow requests with no origin (mobile apps, curl, etc)
     if (!origin) return callback(null, true);
     
-    const allowedOrigins = ['http://localhost', 'https://localhost', 
-      'http://127.0.0.1', 'https://127.0.0.1'];
-    
-    if (allowedOrigins.includes(origin) || origin.startsWith('http://localhost:')) {
+    if (CONFIG.corsOrigins.includes(origin) || origin.startsWith('http://localhost:')) {
       return callback(null, true);
     }
     return callback(new Error('Not allowed by CORS'));
@@ -55,7 +73,7 @@ app.use((req, res, next) => {
 
 // Audit logging
 const auditLog = [];
-const MAX_AUDIT_LOG = 1000;
+const MAX_AUDIT_LOG = CONFIG.auditLogMax;
 
 function logAudit(req, res, startTime) {
   const log = {
@@ -84,8 +102,8 @@ app.use((req, res, next) => {
 
 // Rate limiting for sensitive endpoints
 const rateLimits = new Map();
-const RATE_LIMIT_WINDOW = 60000; // 1 minute
-const RATE_LIMIT_MAX = 30; // requests per window
+const RATE_LIMIT_WINDOW = CONFIG.rateLimitWindow;
+const RATE_LIMIT_MAX = CONFIG.rateLimitMax;
 
 function checkRateLimit(ip) {
   const now = Date.now();
@@ -128,12 +146,9 @@ let jobId = 0;
 
 let browser = null;
 let page = null;
-const screenshotsDir = path.join(__dirname, 'screenshots');
-if (!fs.existsSync(screenshotsDir)) fs.mkdirSync(screenshotsDir, { recursive: true });
 
-// Screenshot cleanup configuration
-const SCREENSHOT_MAX_AGE_HOURS = 24; // Delete screenshots older than 24 hours
-const SCREENSHOT_MAX_COUNT = 50; // Or keep only last 50 screenshots
+// Screenshot configuration
+const screenshotsDir = CONFIG.screenshotsDir;
 
 // Cleanup old screenshots
 function cleanupScreenshots() {
@@ -150,15 +165,15 @@ function cleanupScreenshots() {
     // Delete old screenshots by age
     let deleted = 0;
     files.forEach(file => {
-      if (file.age > SCREENSHOT_MAX_AGE_HOURS) {
+      if (file.age > CONFIG.screenshotMaxAgeHours) {
         fs.unlinkSync(file.path);
         deleted++;
       }
     });
 
     // Or enforce max count (keep most recent)
-    if (files.length > SCREENSHOT_MAX_COUNT) {
-      files.slice(SCREENSHOT_MAX_COUNT).forEach(file => {
+    if (files.length > CONFIG.screenshotMaxCount) {
+      files.slice(CONFIG.screenshotMaxCount).forEach(file => {
         if (fs.existsSync(file.path)) {
           fs.unlinkSync(file.path);
           deleted++;
@@ -174,8 +189,8 @@ function cleanupScreenshots() {
   }
 }
 
-// Run cleanup every hour
-setInterval(cleanupScreenshots, 60 * 60 * 1000);
+// Run cleanup on interval
+setInterval(cleanupScreenshots, CONFIG.screenshotCleanupInterval);
 // Also run on startup
 cleanupScreenshots();
 
@@ -568,9 +583,8 @@ app.get('/metrics', (req, res) => {
   });
 });
 
-const PORT = process.env.BROWSER_PORT || 9876;
-app.listen(PORT, '127.0.0.1', () => {
-  console.log(`🐉 Browser API v2 on http://127.0.0.1:${PORT}`);
+app.listen(CONFIG.port, '127.0.0.1', () => {
+  console.log(`🐉 Browser API on http://127.0.0.1:${CONFIG.port}`);
   console.log(`   Secure defaults, audit logging, rate limiting enabled`);
   console.log(`   POST /navigate  → Returns jobId, poll GET /job/:id`);
   console.log(`   POST /wait-for  → Wait for SPA hydration`);
