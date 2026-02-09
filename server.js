@@ -27,7 +27,100 @@ if (fs.existsSync(walletPath)) {
 
 const app = express();
 app.use(express.json({ limit: '50mb' }));
-app.use(cors({ origin: '*' }));
+
+// CORS - restricted to localhost only for security
+app.use(cors({ 
+  origin: function(origin, callback) {
+    // Allow requests with no origin (mobile apps, curl, etc)
+    if (!origin) return callback(null, true);
+    
+    const allowedOrigins = ['http://localhost', 'https://localhost', 
+      'http://127.0.0.1', 'https://127.0.0.1'];
+    
+    if (allowedOrigins.includes(origin) || origin.startsWith('http://localhost:')) {
+      return callback(null, true);
+    }
+    return callback(new Error('Not allowed by CORS'));
+  }
+}));
+
+// Security headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-XSS-Protection', '1; mode=block');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Audit logging
+const auditLog = [];
+const MAX_AUDIT_LOG = 1000;
+
+function logAudit(req, res, startTime) {
+  const log = {
+    timestamp: new Date().toISOString(),
+    method: req.method,
+    path: req.path,
+    ip: req.ip || 'unknown',
+    statusCode: res.statusCode,
+    durationMs: Date.now() - startTime,
+    userAgent: req.get('User-Agent') || 'unknown'
+  };
+  
+  auditLog.unshift(log);
+  if (auditLog.length > MAX_AUDIT_LOG) {
+    auditLog.pop();
+  }
+  
+  console.log(`[Audit] ${log.method} ${log.path} ${log.statusCode} ${log.durationMs}ms`);
+}
+
+app.use((req, res, next) => {
+  const startTime = Date.now();
+  res.on('finish', () => logAudit(req, res, startTime));
+  next();
+});
+
+// Rate limiting for sensitive endpoints
+const rateLimits = new Map();
+const RATE_LIMIT_WINDOW = 60000; // 1 minute
+const RATE_LIMIT_MAX = 30; // requests per window
+
+function checkRateLimit(ip) {
+  const now = Date.now();
+  const windowStart = now - RATE_LIMIT_WINDOW;
+  
+  const requests = rateLimits.get(ip) || [];
+  const recentRequests = requests.filter(t => t > windowStart);
+  
+  if (recentRequests.length >= RATE_LIMIT_MAX) {
+    return false;
+  }
+  
+  recentRequests.push(now);
+  rateLimits.set(ip, recentRequests);
+  
+  // Cleanup old entries periodically
+  if (Math.random() < 0.01) {
+    for (const [key, times] of rateLimits.entries()) {
+      if (times[times.length - 1] < windowStart) {
+        rateLimits.delete(key);
+      }
+    }
+  }
+  
+  return true;
+}
+
+app.use((req, res, next) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(ip)) {
+    console.warn(`[Security] Rate limit exceeded for ${ip}`);
+    return res.status(429).json({ error: 'Rate limit exceeded' });
+  }
+  next();
+});
 
 // Job queue for long operations
 const jobs = new Map();
@@ -318,12 +411,36 @@ app.post('/wallet/sign', async (req, res) => {
   }
 });
 
+// AUDIT ENDPOINTS
+
+// Get audit log (last 100 entries)
+app.get('/audit', (req, res) => {
+  res.json(auditLog.slice(0, 100));
+});
+
+// Metrics for monitoring
+app.get('/metrics', (req, res) => {
+  res.json({
+    uptime: process.uptime(),
+    memory: process.memoryUsage(),
+    jobs: {
+      active: Array.from(jobs.values()).filter(j => j.status === 'running').length,
+      total: jobs.size
+    },
+    screenshots: fs.readdirSync(screenshotsDir).filter(f => f.endsWith('.png')).length,
+    wallet: walletProvider ? { configured: true, address: walletProvider.address } : { configured: false }
+  });
+});
+
 const PORT = process.env.BROWSER_PORT || 9876;
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`🐉 Browser API v2 on http://127.0.0.1:${PORT}`);
+  console.log(`   Secure defaults, audit logging, rate limiting enabled`);
   console.log(`   POST /navigate  → Returns jobId, poll GET /job/:id`);
   console.log(`   POST /wait-for  → Wait for SPA hydration`);
   console.log(`   POST /click     → With auto-retry`);
+  console.log(`   POST /wallet    → EIP-1193 injection`);
+  console.log(`   GET  /metrics   → Service metrics`);
 });
 
 // Keep alive
